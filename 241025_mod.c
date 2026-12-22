@@ -28,9 +28,15 @@
  *	Ejemplo:
  *	#define EEPROM_I2C_ADDR_1
  *
+ * + Por defecto es para las memorias de Microchip (24xx1025). Para las Atmel
+ *	AT24CM01 hay que declarar MEM_AT24CM01, porque el banco se escoge con otro bit
+ *	del control byte.
+ *	Ejemplo:
+ *	#define MEM_AT24CM01
+ *
  * + Si la memoria no responde (no esta montada, mal soldada o direccion I2C
  *	equivocada) las funciones lo intentan EXT_EEPROM_RETRIES veces y vuelven.
- *	Por defecto son 1000: unos 30mS con I2C por hardware a 400KHz y unos 115mS
+ *	Por defecto son 1000: unos 40mS con I2C por hardware a 400KHz y unos 120mS
  *	por software. Una grabacion tarda 5mS como mucho, asi que no conviene bajar
  *	de 300.
  *	Ejemplo:
@@ -66,7 +72,7 @@
  * 
  * + erase_ext_eeprom(void)
  *		borra todo el contenido de la EEPROM (0xFF)
- *		tarda varios segundos: son 1024 paginas y hasta 5mS por pagina
+ *		tarda unos 4 segundos a 400KHz y 13 a 100KHz (medido con una 24xx1025)
  * 
  * + write_ext_eeprom(short bsb, long address, int data)
  *		escribe en la memoria:
@@ -131,12 +137,26 @@
  ******************************************************************************/
 
 /*
- * Control byte:
- * 0: R/W (1=R/0=W)
- * 1: Address 0
- * 2: Address 1
- * 3: Block select bit
- * 4-7: Control code (0b1010)
+ * Diferentes marcas usan diferente CONTROL_BYTE
+ * MICROCHIP
+ * b7: 1
+ * b6: 0
+ * b5: 1
+ * b4: 0
+ * b3: block select
+ * b2: addr high
+ * b1: addr low
+ * b0: R/W
+ * 
+ * ATMEL
+ * b7: 1
+ * b6: 0
+ * b5: 1
+ * b4: 0
+ * b3: addr high
+ * b2: addr low
+ * b1: block select
+ * b0: R/W
  */
 
 #ifndef EEPROM_SDA
@@ -148,27 +168,34 @@
 #endif
 
 #if defined(EEPROM_I2C_ADDR_3)
-#define CONTROL_BYTE_WRITE	0b10100110
-#define CONTROL_BYTE_READ	0b10100111
+#define MICROCHIP_ADDR	0b10100110
+#define ATMEL_ADDR		0b10101100
 #elif defined(EEPROM_I2C_ADDR_2)
-#define CONTROL_BYTE_WRITE	0b10100100
-#define CONTROL_BYTE_READ	0b10100101
+#define MICROCHIP_ADDR	0b10100100
+#define ATMEL_ADDR		0b10101000
 #elif defined(EEPROM_I2C_ADDR_1)
-#define CONTROL_BYTE_WRITE	0b10100010
-#define CONTROL_BYTE_READ	0b10100011
+#define MICROCHIP_ADDR	0b10100010
+#define ATMEL_ADDR		0b10100100
 #else	//EEPROM_I2C_ADDR_0
-#define CONTROL_BYTE_WRITE	0b10100000
-#define CONTROL_BYTE_READ	0b10100001
+#define MICROCHIP_ADDR	0b10100000
+#define ATMEL_ADDR		0b10100000
 #endif
 
-#define CONTROL_BYTE_WRITE_B0	CONTROL_BYTE_WRITE
-#define CONTROL_BYTE_WRITE_B1	(CONTROL_BYTE_WRITE | (int)1<<3)
+#ifdef MEM_AT24CM01	//memoria atmel
+#define BSB_POS					1
+#define CONTROL_BYTE_WRITE		ATMEL_ADDR
+#define CONTROL_BYTE_READ		(ATMEL_ADDR | 0b00000001)
+#else	//memoria microchip
+#define BSB_POS					3
+#define CONTROL_BYTE_WRITE		MICROCHIP_ADDR
+#define CONTROL_BYTE_READ		(MICROCHIP_ADDR | 0b00000001)
+#endif
 
 #use i2c(MASTER, NOINIT, sda=EEPROM_SDA, scl=EEPROM_SCL, stream=EEPROM_I2C)
 
 #define EEPROM_ADDRESS				long
 #define EEPROM_PAGE_SIZE			128
-#define EEPROM_SIZE					65536	//en realidad el tamaÃ±o de la memoria es del doble, este es el tamaÃ±o de uno de los 2 bloques
+#define EEPROM_SIZE					65536	//en realidad el tamaño de la memoria es del doble, este es el tamaño de uno de los 2 bloques
 #define EEPROM_PAGES				(EEPROM_SIZE / EEPROM_PAGE_SIZE)
 
 #define EXT_EEPROM_BANK_0			0		//banco 0, 65536 bytes disponibles
@@ -246,7 +273,7 @@ long intentos = EXT_EEPROM_RETRIES;
  */
 void erase_ext_eeprom(void){
 long pos = 0;
-int control = CONTROL_BYTE_WRITE_B0;
+int control = CONTROL_BYTE_WRITE;
 
 	do{
 		ext_eeprom_start(control, pos);
@@ -258,13 +285,13 @@ int control = CONTROL_BYTE_WRITE_B0;
 
 		i2c_stop(EEPROM_I2C);
 
-		pos = pos + EEPROM_PAGE_SIZE;
+		//alternamos los dos bloques: mientras uno graba mandamos datos al otro
+		control ^= ((int)1<<BSB_POS);
 
-		//al terminar el bloque 0 seguimos con el bloque 1
-		if(pos == 0){
-			control ^= (CONTROL_BYTE_WRITE_B0 ^ CONTROL_BYTE_WRITE_B1);
+		if(control == CONTROL_BYTE_WRITE){
+			pos = pos + EEPROM_PAGE_SIZE;
 		}
-	}while((pos != 0) || (control != CONTROL_BYTE_WRITE_B0));
+	}while((pos != 0) || (control != CONTROL_BYTE_WRITE));
 }
 
 /*
@@ -278,7 +305,7 @@ int control = CONTROL_BYTE_WRITE_B0;
  * data es el byte que escribiremos en la direccion
  */
 void write_ext_eeprom(short bsb, long address, int data){
-int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
+int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<BSB_POS);
 
 	ext_eeprom_start(ControlByteW, address);
 	if(ext_eeprom_error) return;
@@ -294,7 +321,7 @@ int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
  * data es el byte que escribiremos en la direccion
  */
 void write_ext_eeprom_old(short bsb, long address, int data){
-int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
+int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<BSB_POS);
 
 	//tambien espera ANTES: puede haber una grabacion de write_ext_eeprom() a medias
 	ext_eeprom_start(ControlByteW, address);
@@ -318,7 +345,7 @@ int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
  * len es la cantidad de bytes a escribir
  */
 void write_block_ext_eeprom(short bsb, long start, long len, int* data){
-int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
+int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<BSB_POS);
 
 	while(len != 0){
 		ext_eeprom_start(ControlByteW, start);
@@ -343,8 +370,8 @@ int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
  */
 int read_ext_eeprom(short bsb, long address){
 int data;
-int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
-int ControlByteR = CONTROL_BYTE_READ | ((int)bsb<<3);
+int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<BSB_POS);
+int ControlByteR = CONTROL_BYTE_READ | ((int)bsb<<BSB_POS);
 
 	ext_eeprom_start(ControlByteW, address);
 	if(ext_eeprom_error) return(EMPTY_EEPROM_VAL);
@@ -364,8 +391,8 @@ int ControlByteR = CONTROL_BYTE_READ | ((int)bsb<<3);
  * len es la cantidad de bytes a leer
  */
 void read_block_ext_eeprom(short bsb, long start, long len, int* data){
-int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
-int ControlByteR = CONTROL_BYTE_READ | ((int)bsb<<3);
+int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<BSB_POS);
+int ControlByteR = CONTROL_BYTE_READ | ((int)bsb<<BSB_POS);
 
 	if(len == 0) return;
 

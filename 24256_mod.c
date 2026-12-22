@@ -31,7 +31,7 @@
  *
  * + Si la memoria no responde (no esta montada, mal soldada o direccion I2C
  *	equivocada) las funciones lo intentan EXT_EEPROM_RETRIES veces y vuelven.
- *	Por defecto son 1000: unos 30mS con I2C por hardware a 400KHz y unos 115mS
+ *	Por defecto son 1000: unos 40mS con I2C por hardware a 400KHz y unos 120mS
  *	por software. Una grabacion tarda 5mS como mucho, asi que no conviene bajar
  *	de 300.
  *	Ejemplo:
