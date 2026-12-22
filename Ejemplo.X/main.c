@@ -70,7 +70,7 @@
 #define SECONDS			(1000UL * MILISECONDS)
 
 /* MACROS */
-#define NOW				(get_timer1() + (cont * 0xFFFF))
+#define NOW				(get_timer1() + (cont * 0x10000))
 
 #if defined(TEST_256)
 #include "../24256_mod.c"
@@ -173,7 +173,7 @@ void old_byte_write(void){
 #if defined(EEPROM_1024K)
 		write_ext_eeprom_old(EXT_EEPROM_BANK_0, x, x);
 #else
-		write_ext_eeprom_old(0, x);
+		write_ext_eeprom_old(x, x);
 #endif
 		end = NOW;
 		tiempo[x] = end - start;
@@ -199,7 +199,7 @@ void new_byte_write(void){
 #if defined(EEPROM_1024K)
 		write_ext_eeprom(EXT_EEPROM_BANK_0, x, x);
 #else
-		write_ext_eeprom(0, x);
+		write_ext_eeprom(x, x);
 #endif
 		end = NOW;
 		tiempo[x] = end - start;
@@ -224,9 +224,9 @@ void write_pages(void){
 	for(int x = 0; x < SAMPLES; x++){
 		start = NOW;
 #if defined(EEPROM_1024K)
-		write_block_ext_eeprom(EXT_EEPROM_BANK_0, 0, EEPROM_PAGE_SIZE, buffer);
+		write_block_ext_eeprom(EXT_EEPROM_BANK_0, pos, EEPROM_PAGE_SIZE, buffer);
 #else
-		write_block_ext_eeprom(0, EEPROM_PAGE_SIZE, buffer);
+		write_block_ext_eeprom(pos, EEPROM_PAGE_SIZE, buffer);
 #endif
 		end = NOW;
 		tiempo[x] = end - start;

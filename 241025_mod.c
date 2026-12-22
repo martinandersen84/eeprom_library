@@ -14,7 +14,7 @@
  ******************************************************************************/
 
 /*******************************************************************************
- * CONFIGIRACION
+ * CONFIGURACION
  * 
  * + Para que la libreria funcione hay que declarar los pines que se van a usar:
  *  Ejemplo:
@@ -27,6 +27,31 @@
  *	Por defecto, si no se declara se usa la direccion 0.
  *	Ejemplo:
  *	#define EEPROM_I2C_ADDR_1
+ *
+ * + Si la memoria no responde (no esta montada, mal soldada o direccion I2C
+ *	equivocada) las funciones lo intentan EXT_EEPROM_RETRIES veces y vuelven.
+ *	Por defecto son 1000: unos 30mS con I2C por hardware a 400KHz y unos 115mS
+ *	por software. Una grabacion tarda 5mS como mucho, asi que no conviene bajar
+ *	de 300.
+ *	Ejemplo:
+ *	#define EXT_EEPROM_RETRIES	500
+ ******************************************************************************/
+
+/*******************************************************************************
+ * ERRORES
+ * 
+ * Despues de llamar a cualquier funcion, "ext_eeprom_error" vale TRUE si la
+ * memoria no ha respondido. En ese caso no se ha leido o escrito todo.
+ *	Ejemplo:
+ *	read_block_ext_eeprom(0, 0, 64, valores);
+ *	if(ext_eeprom_error){
+ *		//la memoria no responde
+ *	}
+ *
+ * No detecta que falten las resistencias de pull up o que SCL este a masa: con
+ * el I2C por hardware el PIC se queda esperando al bus.
+ *
+ * Las funciones no se pueden llamar a la vez desde el main y una interrupcion.
  ******************************************************************************/
 
 /*******************************************************************************
@@ -36,9 +61,12 @@
  *		llamar antes de usar la libreria para inicializar el I2C
  *		-speed: usar una de las constantes para escoger velocidad
  *		EXT_EEPROM_100KHZ / EXT_EEPROM_400KHZ
+ *		Solo tiene efecto si los pines son los del I2C por hardware del PIC. En
+ *		cualquier otro pin CCS lo hace por software, siempre a la misma velocidad
  * 
  * + erase_ext_eeprom(void)
  *		borra todo el contenido de la EEPROM (0xFF)
+ *		tarda varios segundos: son 1024 paginas y hasta 5mS por pagina
  * 
  * + write_ext_eeprom(short bsb, long address, int data)
  *		escribe en la memoria:
@@ -60,6 +88,8 @@
  *		se pueden usar las constantes: EXT_EEPROM_BANK_0 y EXT_EEPROM_BANK_1
  *		-start: posicion de comienzo de memoria (0 - 65535)
  *		-len: cantidad de datos a escribir (1 - 65535)
+ *			Si el bloque se pasa del final del banco, sigue por el principio del
+ *			MISMO banco. Lo mismo ocurre al leer.
  *		-*data: puntero del array donde tenemos los datos guardados
  *			CUIDADO, la funcion no comprueba el tamaño del array. Tenemos
  *			que pasarle un array del al menos el tamaño "len" para que no
@@ -158,6 +188,11 @@
 
 #define EMPTY_EEPROM_VAL			0xFF	//valor de memoria vacia
 
+//intentos antes de dar la memoria por perdida
+#ifndef EXT_EEPROM_RETRIES
+#define EXT_EEPROM_RETRIES			1000
+#endif
+
 /*
  * Incializa la EEPROM externa
  */
@@ -176,34 +211,46 @@ void init_ext_eeprom(short speed){
 	}
 }
 
+//indica si la memoria no respondio en la ultima operacion
+short ext_eeprom_error = FALSE;
+
+/*
+ * Espera a que la memoria este lista y le manda la direccion. La usan todas las
+ * demas funciones.
+ * Mientras esta grabando, la memoria no responde al control byte. Si despues de
+ * EXT_EEPROM_RETRIES intentos sigue sin responder pone ext_eeprom_error a TRUE.
+ */
+void ext_eeprom_start(int control, long address){
+long intentos = EXT_EEPROM_RETRIES;
+
+	ext_eeprom_error = FALSE;
+
+	do{
+		i2c_start(EEPROM_I2C, 1);				//1 = start normal
+
+		//solo vale ACK: con I2C por hardware i2c_write() tambien puede devolver 2
+		if(i2c_write(EEPROM_I2C, control) == EXT_EEPROM_SLAVE_ACK){
+			i2c_write(EEPROM_I2C, address>>8);	//address high
+			i2c_write(EEPROM_I2C, address);		//address low
+			return;
+		}
+
+		i2c_stop(EEPROM_I2C);
+	}while(--intentos != 0);
+
+	ext_eeprom_error = TRUE;
+}
+
 /*
  * Borra todo el contenido de la EEPROM
  */
 void erase_ext_eeprom(void){
 long pos = 0;
-		
-	for(long x = 0; x < EEPROM_PAGES; x++){
-		/* BLOQUE 0 */
-		do{
-			i2c_start(EEPROM_I2C);
-		}while(i2c_write(EEPROM_I2C, CONTROL_BYTE_WRITE_B0) == EXT_EEPROM_SLAVE_NO_ACK);
+int control = CONTROL_BYTE_WRITE_B0;
 
-		i2c_write(EEPROM_I2C, pos>>8);	//address high
-		i2c_write(EEPROM_I2C, pos);		//address low
-
-		for(int y = 0; y < EEPROM_PAGE_SIZE; y++){
-			i2c_write(EEPROM_I2C, EMPTY_EEPROM_VAL);
-		}
-
-		i2c_stop(EEPROM_I2C);
-
-		/* BLOQUE 1 */
-		do{
-			i2c_start(EEPROM_I2C);
-		}while(i2c_write(EEPROM_I2C, CONTROL_BYTE_WRITE_B1) == EXT_EEPROM_SLAVE_NO_ACK);
-
-		i2c_write(EEPROM_I2C, pos>>8);	//address high
-		i2c_write(EEPROM_I2C, pos);		//address low
+	do{
+		ext_eeprom_start(control, pos);
+		if(ext_eeprom_error) return;
 
 		for(int y = 0; y < EEPROM_PAGE_SIZE; y++){
 			i2c_write(EEPROM_I2C, EMPTY_EEPROM_VAL);
@@ -212,7 +259,12 @@ long pos = 0;
 		i2c_stop(EEPROM_I2C);
 
 		pos = pos + EEPROM_PAGE_SIZE;
-	}
+
+		//al terminar el bloque 0 seguimos con el bloque 1
+		if(pos == 0){
+			control ^= (CONTROL_BYTE_WRITE_B0 ^ CONTROL_BYTE_WRITE_B1);
+		}
+	}while((pos != 0) || (control != CONTROL_BYTE_WRITE_B0));
 }
 
 /*
@@ -228,13 +280,9 @@ long pos = 0;
 void write_ext_eeprom(short bsb, long address, int data){
 int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
 
-	//esperamos a que la memoria este lista
-	do{
-		i2c_start(EEPROM_I2C);
-	}while(i2c_write(EEPROM_I2C, ControlByteW) == EXT_EEPROM_SLAVE_NO_ACK);
-	
-	i2c_write(EEPROM_I2C, address>>8);	//address high
-	i2c_write(EEPROM_I2C, address);		//address low
+	ext_eeprom_start(ControlByteW, address);
+	if(ext_eeprom_error) return;
+
 	i2c_write(EEPROM_I2C, data);		//data byte
 	i2c_stop(EEPROM_I2C);				//stop condition
 }
@@ -247,18 +295,18 @@ int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
  */
 void write_ext_eeprom_old(short bsb, long address, int data){
 int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
-	
-	i2c_start(EEPROM_I2C);				//start
-	i2c_write(EEPROM_I2C, ControlByteW);//control byte
-	i2c_write(EEPROM_I2C, address>>8);	//address high
-	i2c_write(EEPROM_I2C, address);		//address low
+
+	//tambien espera ANTES: puede haber una grabacion de write_ext_eeprom() a medias
+	ext_eeprom_start(ControlByteW, address);
+	if(ext_eeprom_error) return;
+
 	i2c_write(EEPROM_I2C, data);		//data byte
 	i2c_stop(EEPROM_I2C);				//stop
-	
+
 	//esperamos a que la memoria termine
-	do{
-		i2c_start(EEPROM_I2C);
-	}while(i2c_write(EEPROM_I2C, ControlByteW) == EXT_EEPROM_SLAVE_NO_ACK);
+	ext_eeprom_start(ControlByteW, address);
+	if(ext_eeprom_error) return;
+
 	i2c_stop(EEPROM_I2C);				//stop
 }
 
@@ -270,50 +318,38 @@ int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
  * len es la cantidad de bytes a escribir
  */
 void write_block_ext_eeprom(short bsb, long start, long len, int* data){
-short primero;		//indica si es el primer valor del bloque
 int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
-long end = start + len;
 
-	do{
-		//esperamos a que la memoria este lista
+	while(len != 0){
+		ext_eeprom_start(ControlByteW, start);
+		if(ext_eeprom_error) return;
+
+		//escribimos hasta el final de la pagina o hasta que no queden datos
 		do{
-			i2c_start(EEPROM_I2C);
-		}while(i2c_write(EEPROM_I2C, ControlByteW) == EXT_EEPROM_SLAVE_NO_ACK);
-
-		i2c_write(EEPROM_I2C, start>>8);	//address high
-		i2c_write(EEPROM_I2C, start);		//address low
-		
-		primero = TRUE;
-		
-		while((primero == TRUE) || (start%EEPROM_PAGE_SIZE != 0)){
 			i2c_write(EEPROM_I2C, *data++);
 			start++;
-			primero = FALSE;
-		};
-		
+			len--;
+		}while((len != 0) && (((int)start & (EEPROM_PAGE_SIZE - 1)) != 0));
+
 		i2c_stop(EEPROM_I2C);
-	}while(start < end);
+	}
 }
 
 /*
  * Lee de la EEPROM externa
  * Lee un byte del bloque y direccion que le pasamos
  * Comprueba que haya terminado cualquier grabacion antes de leer.
+ * Si la memoria no responde devuelve 0xFF y ext_eeprom_error vale TRUE.
  */
 int read_ext_eeprom(short bsb, long address){
 int data;
 int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
 int ControlByteR = CONTROL_BYTE_READ | ((int)bsb<<3);
 
-	//esperamos que la memoria este lista
-	do{
-		i2c_start(EEPROM_I2C);
-	}while(i2c_write(EEPROM_I2C, ControlByteW) == EXT_EEPROM_SLAVE_NO_ACK);
-	
-	i2c_write(EEPROM_I2C, address>>8);		//address high
-	i2c_write(EEPROM_I2C, address);			//address low
+	ext_eeprom_start(ControlByteW, address);
+	if(ext_eeprom_error) return(EMPTY_EEPROM_VAL);
 
-	i2c_start(EEPROM_I2C);					//start condition
+	i2c_start(EEPROM_I2C, 2);				//2 = restart
 	i2c_write(EEPROM_I2C, ControlByteR);	//control byte (read)
 	data = i2c_read(EEPROM_I2C, EXT_EEPROM_MASTER_NO_ACK);	//read byte
 	i2c_stop(EEPROM_I2C);					//stop condition
@@ -331,21 +367,18 @@ void read_block_ext_eeprom(short bsb, long start, long len, int* data){
 int ControlByteW = CONTROL_BYTE_WRITE | ((int)bsb<<3);
 int ControlByteR = CONTROL_BYTE_READ | ((int)bsb<<3);
 
-   //esperamos que la memoria este lista
-	do{
-		i2c_start(EEPROM_I2C);
-	}while(i2c_write(EEPROM_I2C, ControlByteW) == EXT_EEPROM_SLAVE_NO_ACK);
-	
-	i2c_write(EEPROM_I2C, start>>8);		//address high
-	i2c_write(EEPROM_I2C, start);			//address low
+	if(len == 0) return;
 
-	i2c_start(EEPROM_I2C);					//start condition
+	ext_eeprom_start(ControlByteW, start);
+	if(ext_eeprom_error) return;
+
+	i2c_start(EEPROM_I2C, 2);				//2 = restart
 	i2c_write(EEPROM_I2C, ControlByteR);	//control byte (read)
-	
-	for(long i = 0; i < len-1 ; i++){
+
+	while(--len != 0){
 		*data++ = i2c_read(EEPROM_I2C, EXT_EEPROM_MASTER_ACK);	//read byte
 	}
-	
+
 	*data = i2c_read(EEPROM_I2C, EXT_EEPROM_MASTER_NO_ACK);		//read last byte
 	i2c_stop(EEPROM_I2C);					//stop condition
 }
@@ -359,7 +392,6 @@ int ControlByteR = CONTROL_BYTE_READ | ((int)bsb<<3);
  */
 #if definedinc(STDOUT)
 void print_ext_eeprom(short bsb, long start, long len){
-long end = start + len;
 long page = start / EEPROM_PAGE_SIZE;
 	
 	printf("\r\nEEPROM BLOCK %u (%Lu - %Lu):\r\n", bsb, start, start + len - 1);
@@ -372,7 +404,7 @@ long page = start / EEPROM_PAGE_SIZE;
 	}
 	
 	//imprimimos valores
-	for(long x = start; x < end; x++){
+	for(long x = start; len != 0; x++, len--){
 		//imprimo cambio de linea en los multiplos de 8
 		if((x%8 == 0) && (x != start)){
 			printf("\r\n");
@@ -384,7 +416,14 @@ long page = start / EEPROM_PAGE_SIZE;
 			}
 		}
 		
-		printf("%02X ", read_ext_eeprom(bsb, x));	//imprimo valor
+		int valor = read_ext_eeprom(bsb, x);
+
+		if(ext_eeprom_error){
+			printf("\r\nLA MEMORIA NO RESPONDE\r\n");
+			return;
+		}
+
+		printf("%02X ", valor);	//imprimo valor
 	}
 	
 	printf("\r\n\r\n");
